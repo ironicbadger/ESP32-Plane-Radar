@@ -64,44 +64,57 @@ int performGetWithPoll(HTTPClient& http, unsigned long timeout_ms) {
   return HTTPC_ERROR_READ_TIMEOUT;
 }
 
-bool readResponseBodyWithPoll(HTTPClient& http, String& payload,
-                              unsigned long timeout_ms) {
-  WiFiClient* stream = http.getStreamPtr();
-  if (stream == nullptr) {
-    return false;
+/**
+ * Collects the decoded HTTP body. HTTPClient::writeToStream() already unwraps
+ * both Content-Length and Transfer-Encoding: chunked; reading getStream()
+ * directly does not, so Cloudflare's chunk size lines (and a trailing "0")
+ * were passed to ArduinoJson as InvalidInput.
+ */
+class PollingBodySink : public Stream {
+ public:
+  explicit PollingBodySink(String& dest) : dest_(dest) {}
+
+  size_t write(uint8_t c) override {
+    pollNetwork();
+    return dest_.concat(static_cast<char>(c)) ? 1 : 0;
   }
 
+  size_t write(const uint8_t* buffer, size_t size) override {
+    if (buffer == nullptr || size == 0) {
+      return 0;
+    }
+    pollNetwork();
+    return dest_.concat(reinterpret_cast<const char*>(buffer),
+                        static_cast<unsigned>(size))
+               ? size
+               : 0;
+  }
+
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+  void flush() override {}
+
+ private:
+  String& dest_;
+};
+
+bool readResponseBodyWithPoll(HTTPClient& http, String& payload,
+                              unsigned long timeout_ms) {
+  payload = "";
   const int content_length = http.getSize();
   if (content_length > 0) {
     payload.reserve(static_cast<unsigned>(content_length + 1));
   }
 
-  uint8_t buffer[512];
-  const unsigned long started_ms = millis();
-  while (millis() - started_ms < timeout_ms) {
-    pollNetwork();
-    const int available = stream->available();
-    if (available > 0) {
-      const int to_read =
-          available > static_cast<int>(sizeof(buffer)) ? static_cast<int>(sizeof(buffer))
-                                                       : available;
-      const int read_bytes = stream->readBytes(buffer, to_read);
-      if (read_bytes > 0) {
-        payload.concat(reinterpret_cast<const char*>(buffer),
-                       static_cast<unsigned>(read_bytes));
-      }
-    }
-    if (content_length > 0 &&
-        static_cast<int>(payload.length()) >= content_length) {
-      break;
-    }
-    if (!http.connected() && stream->available() <= 0) {
-      break;
-    }
-    delay(1);
+  WiFiClient* stream = http.getStreamPtr();
+  if (stream != nullptr && timeout_ms > 0) {
+    stream->setTimeout(timeout_ms);
   }
 
-  return payload.length() > 0;
+  PollingBodySink sink(payload);
+  const int written = http.writeToStream(&sink);
+  return written > 0 && payload.length() > 0;
 }
 
 float kmToNauticalMiles(float km) { return km / kKmPerNm; }
